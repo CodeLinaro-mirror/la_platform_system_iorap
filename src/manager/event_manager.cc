@@ -17,6 +17,7 @@
 #include "binder/package_version_map.h"
 #include "common/debug.h"
 #include "common/expected.h"
+#include "common/printer.h"
 #include "common/rx_async.h"
 #include "common/trace.h"
 #include "db/app_component_name.h"
@@ -34,19 +35,21 @@
 #include <android-base/properties.h>
 #include <rxcpp/rx.hpp>
 #include <server_configurable_flags/get_flags.h>
+#include <utils/misc.h>
+#include <utils/Trace.h>
 
 #include <atomic>
 #include <filesystem>
 #include <functional>
 #include <type_traits>
 #include <unordered_map>
-#include <utils/Trace.h>
 
 using rxcpp::observe_on_one_worker;
 
 namespace iorap::manager {
 
 using binder::AppLaunchEvent;
+using binder::DexOptEvent;
 using binder::JobScheduledEvent;
 using binder::RequestId;
 using binder::TaskResult;
@@ -58,6 +61,10 @@ using perfetto::PerfettoStreamCommand;
 using perfetto::PerfettoTraceProto;
 
 using db::AppComponentName;
+
+static std::atomic<bool> s_tracing_allowed{false};
+static std::atomic<bool> s_readahead_allowed{false};
+static std::atomic<uint64_t> s_min_traces{3};
 
 struct PackageBlacklister {
   // "x.y.z;foo.bar.baz" colon-separated list of substrings
@@ -189,6 +196,8 @@ struct AppLaunchEventState {
 
     DCHECK_GE(event.sequence_id, 0);
     sequence_id_ = static_cast<size_t>(event.sequence_id);
+    allowed_readahead_ = s_readahead_allowed;
+    allowed_tracing_ = s_tracing_allowed;
 
     switch (event.type) {
       case Type::kIntentStarted: {
@@ -219,6 +228,18 @@ struct AppLaunchEventState {
         history_id_observable.connect();
 
         DCHECK(!IsTracing());
+
+        // The time should be set before perfetto tracing.
+        // Record the timestamp even no perfetto tracing is triggered,
+        // because the tracing may start in the following ActivityLaunched
+        // event. Otherwise, there will be no starting timestamp and
+        // trace without starting timestamp is not considered for compilation.
+        if (event.timestamp_nanos >= 0) {
+          intent_started_ns_ = event.timestamp_nanos;
+        } else {
+          LOG(WARNING) << "Negative event timestamp: " << event.timestamp_nanos;
+        }
+
         // Optimistically start tracing if we have the activity in the intent.
         if (!event.intent_proto->has_component()) {
           // Can't do anything if there is no component in the proto.
@@ -231,12 +252,6 @@ struct AppLaunchEventState {
         }
         if (allowed_tracing_ && !IsReadAhead()) {
           rx_lifetime_ = StartTracing(std::move(component_name));
-        }
-
-        if (event.timestamp_nanos >= 0) {
-          intent_started_ns_ = event.timestamp_nanos;
-        } else {
-          LOG(WARNING) << "Negative event timestamp: " << event.timestamp_nanos;
         }
 
         break;
@@ -287,7 +302,7 @@ struct AppLaunchEventState {
 
           AbortTrace();
           AbortReadAhead();
-        } else if (!IsTracing() || !IsReadAhead()) {  // and the temperature is Cold.
+        } else if (!IsTracing() && !IsReadAhead()) {  // and the temperature is Cold.
           // Start late trace when intent didn't have a component name
           LOG(VERBOSE) << "AppLaunchEventState#OnNewEvent need to start new trace";
 
@@ -373,10 +388,15 @@ struct AppLaunchEventState {
     // Firstly, try to find the compiled trace from sqlite.
     android::base::Timer timer{};
     db::DbHandle db{db::SchemaModel::GetSingleton()};
-    int version = version_map_->GetOrQueryPackageVersion(component_name.package);
+    std::optional<int> version =
+        version_map_->GetOrQueryPackageVersion(component_name.package);
+    if (!version) {
+      LOG(DEBUG) << "The version is NULL, maybe package manager is down.";
+      return std::nullopt;
+    }
     db::VersionedComponentName vcn{component_name.package,
                                    component_name.activity_name,
-                                   version};
+                                   *version};
 
     std::optional<db::PrefetchFileModel> compiled_trace =
           db::PrefetchFileModel::SelectByVersionedComponentName(db, vcn);
@@ -450,7 +470,8 @@ struct AppLaunchEventState {
     return is_tracing_;
   }
 
-  rxcpp::composite_subscription StartTracing(AppComponentName component_name) {
+  std::optional<rxcpp::composite_subscription> StartTracing(
+      AppComponentName component_name) {
     DCHECK(allowed_tracing_);
     DCHECK(!IsTracing());
 
@@ -488,10 +509,15 @@ struct AppLaunchEventState {
              LOG(VERBOSE) << "StartTracing -- PerfettoTraceProto received (2)";
            });
 
-    int version = version_map_->GetOrQueryPackageVersion(component_name_->package);
+    std::optional<int> version =
+        version_map_->GetOrQueryPackageVersion(component_name_->package);
+    if (!version) {
+      LOG(DEBUG) << "The version is NULL, maybe package manager is down.";
+      return std::nullopt;
+    }
     db::VersionedComponentName versioned_component_name{component_name.package,
                                                         component_name.activity_name,
-                                                        version};
+                                                        *version};
     lifetime = RxAsync::SubscribeAsync(*async_pool_,
         std::move(stream_via_threads),
         /*on_next*/[versioned_component_name]
@@ -551,7 +577,6 @@ struct AppLaunchEventState {
 
   void AbortTrace() {
     LOG(VERBOSE) << "AppLaunchEventState - AbortTrace";
-    DCHECK(allowed_tracing_);
 
     // if the tracing is not running, do nothing.
     if (!IsTracing()){
@@ -575,7 +600,6 @@ struct AppLaunchEventState {
 
   void MarkPendingTrace() {
     LOG(VERBOSE) << "AppLaunchEventState - MarkPendingTrace";
-    DCHECK(allowed_tracing_);
     DCHECK(is_tracing_);
     DCHECK(rx_lifetime_.has_value());
 
@@ -591,6 +615,7 @@ struct AppLaunchEventState {
       LOG(VERBOSE) << "AppLaunchEventState - MarkPendingTrace - lifetime was empty";
     }
 
+    is_tracing_ = false;
     // FIXME: how do we clear this vector?
   }
 
@@ -634,11 +659,16 @@ struct AppLaunchEventState {
 
     using namespace iorap::db;
 
-    int version = version_map_->GetOrQueryPackageVersion(component_name_->package);
+    std::optional<int> version =
+        version_map_->GetOrQueryPackageVersion(component_name_->package);
+    if (!version) {
+      LOG(DEBUG) << "The version is NULL, maybe package manager is down.";
+      return std::nullopt;
+    }
     std::optional<ActivityModel> activity =
         ActivityModel::SelectOrInsert(db,
                                       component_name_->package,
-                                      version,
+                                      *version,
                                       component_name_->activity_name);
 
     if (!activity) {
@@ -916,33 +946,13 @@ class EventManager::Impl {
     // Try to create version map
     RetryCreateVersionMap();
 
-    // TODO: read all properties from one config class.
-    // PH properties do not work if they contain ".". "_" was instead used here.
-    const char* ph_namespace = "runtime_native_boot";
-    tracing_allowed_ = server_configurable_flags::GetServerConfigurableFlag(
-        ph_namespace,
-        "iorap_perfetto_enable",
-        ::android::base::GetProperty("iorapd.perfetto.enable", /*default*/"true")) == "true";
-    readahead_allowed_ = server_configurable_flags::GetServerConfigurableFlag(
-        ph_namespace,
-        "iorap_readahead_enable",
-        ::android::base::GetProperty("iorapd.readahead.enable", /*default*/"true")) == "true";
-
-    package_blacklister_ = PackageBlacklister{
-        /* Colon-separated string list of blacklisted packages, e.g.
-         * "foo.bar.baz;com.fake.name" would blacklist {"foo.bar.baz", "com.fake.name"} packages.
-         *
-         * Blacklisted packages are ignored by iorapd.
-         */
-        server_configurable_flags::GetServerConfigurableFlag(
-            ph_namespace,
-            "iorap_blacklisted_packages",
-            ::android::base::GetProperty("iorapd.blacklist_packages",
-                                         /*default*/""))
-    };
+    iorap::common::StderrLogPrinter printer{"iorapd"};
+    RefreshSystemProperties(printer);
 
     rx_lifetime_ = InitializeRxGraph();
     rx_lifetime_jobs_ = InitializeRxGraphForJobScheduledEvents();
+
+    android::add_sysprop_change_callback(&Impl::OnSyspropChanged, /*priority*/-10000);
   }
 
   void RetryCreateVersionMap() {
@@ -993,6 +1003,16 @@ class EventManager::Impl {
     // In theory returns BAD_VALUE to the other side of this binder connection.
     // In practice we use 'oneway' flags so this doesn't matter on a regular build.
     return false;
+  }
+
+  bool OnDexOptEvent(RequestId request_id,
+                     const DexOptEvent& event) {
+    LOG(VERBOSE) << "EventManager::OnDexOptEvent("
+                 << "request_id=" << request_id.request_id << ","
+                 << event.package_name
+                 << ")";
+
+    return PurgePackage(event.package_name);
   }
 
   bool OnJobScheduledEvent(RequestId request_id,
@@ -1107,6 +1127,7 @@ class EventManager::Impl {
         min_traces,
         std::make_shared<maintenance::Exec>()};
 
+      LOG(DEBUG) << "StartMaintenance: min_traces=" << min_traces;
       maintenance::CompileAppsOnDevice(db, params);
     }
   }
@@ -1133,7 +1154,7 @@ class EventManager::Impl {
                          /*inode_textcache=*/std::nullopt,
                          /*verbose=*/false,
                          /*recompile=*/false,
-                         /*min_traces=*/3);
+                         s_min_traces);
 
         // TODO: probably this shouldn't be emitted until most of the usual DCHECKs
         // (for example, validate a job isn't already started, the request is not reused, etc).
@@ -1196,6 +1217,82 @@ class EventManager::Impl {
       } else {
         LOG(WARNING) << "EventManager: TaskResultCallbacks may have been released early";
       }
+  }
+
+  static void OnSyspropChanged() {
+    LOG(DEBUG) << "OnSyspropChanged";
+  }
+
+  void RefreshSystemProperties(::android::Printer& printer) {
+    // TODO: read all properties from one config class.
+    // PH properties do not work if they contain ".". "_" was instead used here.
+    const char* ph_namespace = "runtime_native_boot";
+    tracing_allowed_ = server_configurable_flags::GetServerConfigurableFlag(
+        ph_namespace,
+        "iorap_perfetto_enable",
+        ::android::base::GetProperty("iorapd.perfetto.enable", /*default*/"true")) == "true";
+    s_tracing_allowed = tracing_allowed_;
+    printer.printFormatLine("iorapd.perfetto.enable = %s", tracing_allowed_ ? "true" : "false");
+
+    readahead_allowed_ = server_configurable_flags::GetServerConfigurableFlag(
+        ph_namespace,
+        "iorap_readahead_enable",
+        ::android::base::GetProperty("iorapd.readahead.enable", /*default*/"true")) == "true";
+    s_readahead_allowed = readahead_allowed_;
+    printer.printFormatLine("iorapd.readahead.enable = %s", s_readahead_allowed ? "true" : "false");
+
+    s_min_traces =
+        ::android::base::GetUintProperty<uint64_t>("iorapd.maintenance.min_traces", /*default*/1);
+    uint64_t min_traces = s_min_traces;
+    printer.printFormatLine("iorapd.maintenance.min_traces = %" PRIu64, min_traces);
+
+    package_blacklister_ = PackageBlacklister{
+        /* Colon-separated string list of blacklisted packages, e.g.
+         * "foo.bar.baz;com.fake.name" would blacklist {"foo.bar.baz", "com.fake.name"} packages.
+         *
+         * Blacklisted packages are ignored by iorapd.
+         */
+        server_configurable_flags::GetServerConfigurableFlag(
+            ph_namespace,
+            "iorap_blacklisted_packages",
+            ::android::base::GetProperty("iorapd.blacklist_packages",
+                                         /*default*/""))
+    };
+
+    LOG(DEBUG) << "RefreshSystemProperties";
+  }
+
+  bool PurgePackage(::android::Printer& printer, const std::string& package_name) {
+    (void)printer;
+    return PurgePackage(package_name);
+  }
+
+  bool PurgePackage(const std::string& package_name) {
+    db::DbHandle db{db::SchemaModel::GetSingleton()};
+    db::CleanUpFilesForPackage(db, package_name);
+    LOG(DEBUG) << "PurgePackage: " << package_name;
+    return true;
+  }
+
+  bool CompilePackage(::android::Printer& printer, const std::string& package_name) {
+    (void)printer;
+
+    ScopedFormatTrace atrace_compile_app(ATRACE_TAG_PACKAGE_MANAGER,
+                                         "Compile one app on device");
+
+    maintenance::ControllerParameters params{
+      /*output_text*/false,
+      /*inode_textcache*/std::nullopt,
+      WOULD_LOG(VERBOSE),
+      /*recompile*/false,
+      s_min_traces,
+      std::make_shared<maintenance::Exec>()};
+
+    db::DbHandle db{db::SchemaModel::GetSingleton()};
+    bool res = maintenance::CompileSingleAppOnDevice(db, std::move(params), package_name);
+    LOG(DEBUG) << "CompilePackage: " << package_name;
+
+    return res;
   }
 
   bool readahead_allowed_{true};
@@ -1273,6 +1370,11 @@ bool EventManager::OnAppLaunchEvent(RequestId request_id,
   return impl_->OnAppLaunchEvent(request_id, event);
 }
 
+bool EventManager::OnDexOptEvent(RequestId request_id,
+                                 const DexOptEvent& event) {
+  return impl_->OnDexOptEvent(request_id, event);
+}
+
 bool EventManager::OnJobScheduledEvent(RequestId request_id,
                                        const JobScheduledEvent& event) {
   return impl_->OnJobScheduledEvent(request_id, event);
@@ -1284,6 +1386,18 @@ bool EventManager::OnPackageChanged(const android::content::pm::PackageChangeEve
 
 void EventManager::Dump(/*borrow*/::android::Printer& printer) {
   return impl_->Dump(printer);
+}
+
+void EventManager::RefreshSystemProperties(::android::Printer& printer) {
+  return impl_->RefreshSystemProperties(printer);
+}
+
+bool EventManager::PurgePackage(::android::Printer& printer, const std::string& package_name) {
+  return impl_->PurgePackage(printer, package_name);
+}
+
+bool EventManager::CompilePackage(::android::Printer& printer, const std::string& package_name) {
+  return impl_->CompilePackage(printer, package_name);
 }
 
 }  // namespace iorap::manager
